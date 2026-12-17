@@ -1977,6 +1977,112 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/turnip/test_autotune_mode.py "$OUT/mesa/
 '''
 
 [[test]]
+name = "turnip-linear-colour-sysmem"
+paths = ["userland/turnip/patches/", "tests/turnip/test_linear_colour_sysmem.cpp"]
+needs = ["MESA_SOURCE"]
+run = '''
+git init -q "$OUT/mesa"
+mkdir -p "$OUT/mesa/src/freedreno/vulkan"
+git -C "$MESA_SOURCE" show 6faf5977d56fb4d7b859a6047590e30b2573f811:src/freedreno/vulkan/tu_autotune.cc > "$OUT/mesa/src/freedreno/vulkan/tu_autotune.cc"
+for p in userland/turnip/patches/00*.patch; do
+  if grep -q 'src/freedreno/vulkan/tu_autotune\.cc' "$p"; then
+    git -C "$OUT/mesa" apply --include=src/freedreno/vulkan/tu_autotune.cc "$PWD/$p" || exit 1
+  fi
+done
+python3 - "$OUT/mesa/src/freedreno/vulkan/tu_autotune.cc" "$OUT/linear_colour_helper.inc" "$OUT/get_optimal_mode_body.inc" <<'PY'
+import sys
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text()
+
+
+def skip_trivia(text, i):
+    n = len(text)
+    while i < n:
+        if text.startswith('//', i):
+            j = text.find('\n', i)
+            i = n if j < 0 else j + 1
+        elif text.startswith('/*', i):
+            j = text.find('*/', i + 2)
+            if j < 0:
+                raise SystemExit('unterminated comment')
+            i = j + 2
+        elif text[i] in '"\'':
+            q = text[i]
+            i += 1
+            while i < n and text[i] != q:
+                i += 2 if text[i] == '\\' else 1
+            i += 1
+        else:
+            break
+    return i
+
+
+def match_brace(text, open_idx):
+    i = open_idx
+    depth = 0
+    n = len(text)
+    while i < n:
+        i = skip_trivia(text, i)
+        if i >= n:
+            break
+        c = text[i]
+        if c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise SystemExit('unmatched brace')
+
+
+def extract_function(text, name):
+    needle = name + '('
+    p = text.index(needle)
+    start = text.rfind('\n', 0, p)
+    start = 0 if start < 0 else start + 1
+    prev_nl = text.rfind('\n', 0, start - 1)
+    prev = text[prev_nl + 1:start].strip() if start > 0 else ''
+    if prev.startswith('static ') or prev in ('bool', 'int', 'void'):
+        start = prev_nl + 1
+    brace = text.index('{', p)
+    end = match_brace(text, brace)
+    return text[start:end + 1]
+
+
+helper = extract_function(text, 'tu_has_linear_color_attachment')
+lazy_helper = extract_function(text, 'tu_has_gmem_avoidable_lazy_attachment')
+get_sig = text.index('tu_autotune::get_optimal_mode(')
+get_brace = text.index('{', get_sig)
+get_end = match_brace(text, get_brace)
+body = text[get_brace + 1:get_end]
+
+assert 'iview->image->layout[0].tile_mode == TILE6_LINEAR' in helper, \
+    'helper must test the base image layout, not a different tile mode field'
+assert 'fdl_tile_mode' not in helper and 'base_mip' not in helper, \
+    '0057 pins the conservative base-image layout; update this test with device evidence before view-mip matching'
+assert 'tu_has_linear_color_attachment(cmd_state, pass)' in body, \
+    'get_optimal_mode no longer calls the linear colour attachment helper'
+assert 'tu_has_gmem_avoidable_lazy_attachment(cmd_state, pass, framebuffer)' in body, \
+    'get_optimal_mode no longer guards against GMEM-avoidable unbacked lazy attachments'
+assert 'return forced("Linear colour attachment", render_mode::SYSMEM);' in body, \
+    'linear colour attachment no longer forces SYSMEM with its own reason'
+prof = body.index('algorithm::PROFILED')
+bw = body.index('algorithm::BANDWIDTH')
+call = body.index('tu_has_linear_color_attachment(cmd_state, pass)')
+assert prof < bw < call, 'linear check must live in the bandwidth branch after profiled'
+assert call < body.index('return default_mode;'), 'linear check must precede the default return'
+
+Path(sys.argv[2]).write_text(helper + '\n\n' + lazy_helper + '\n')
+Path(sys.argv[3]).write_text(body)
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/turnip/test_linear_colour_sysmem.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "turnip-disk-cache-process-dir"
 paths = ["userland/turnip/patches/", "tests/turnip/disk_cache_process_dir.py", "tests/turnip/test_disk_cache_process_dir.c"]
 needs = ["MESA_SOURCE"]
