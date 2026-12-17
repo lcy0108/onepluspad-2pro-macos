@@ -1,0 +1,308 @@
+SPDX-License-Identifier: MIT
+
+Omit provably-unused memoryless DontCare/DontCare color attachments from
+inline-first PassShape, VkRenderPass, VkFramebuffer, and ClearValues so
+tile-based Vulkan drivers (e.g. Turnip) never allocate transient physical
+backing BOs for memoryless color slots that no draw writes or fetches.
+
+Any draw that writes or fetches an omitted memoryless color, or uses
+fragment imageblock, tile dispatch, or executeCommandsInBuffer, replaces
+the unrecorded instance or splits into a new instance with the full
+PassShape and zero-cleared backing, preserving exact Metal semantics.
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 9ade578..e4e3dc3 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2332,8 +2332,6 @@ impl CommandBuffer {
+             None => (full, None, descriptor),
+         };
+         let rate_map = RateMappedPass::of(CALL, descriptor, &layout, screen)?;
+-        let shape = PassShape::of(&layout)?;
+-        let compatible = render_target::shared_compatible_pass(device, &shape)?;
+         if again.is_none() {
+             if let Some(problem) = self.state().refusal() {
+                 return Err(invalid(CALL, problem));
+@@ -2352,6 +2350,11 @@ impl CommandBuffer {
+             device.shared().counts.pass_not_inline(why);
+         }
+         let inline = opens.is_ok();
++        let mut shape = PassShape::of(&layout)?;
++        if inline {
++            inline_first::omit_memoryless(&layout, &mut shape);
++        }
++        let compatible = render_target::shared_compatible_pass(device, &shape)?;
+         // And its instances after a split, where no attachment is a shadowed texture
+         // (`render/inline_splits.rs`).
+         let splits = inline && !shadows::attachments_shadowed(&layout);
+@@ -5273,7 +5276,7 @@ impl RenderLowering {
+             (Some(_), None) => return Err(internal("a shader-side depth test without a depth")),
+             (None, _) => None,
+         };
+-        let clear_values = render_target::clear_values(&layout);
++        let clear_values = render_target::clear_values_for(&layout, &instances[0].shape);
+         // Fetched textures' scratch images: copied in where Metal loads the texture, and back
+         // where it stores it (`attachment_stand_in.rs`).
+         // Each over the render area, but the copy back of a stand-in its pass clears past the
+@@ -5715,7 +5718,14 @@ impl RenderLowering {
+         // first instance loaded, which no draw of it wrote over (`render/inline_first.rs`). Where
+         // the instance after it recorded inline too, the backings arrived with it and were
+         // cleared before it (`render/inline_splits.rs`): their uses are these, recorded there.
+-        let backings_after_first = match inline {
++        let omitted_first = instances.first().is_some_and(|first| {
++            layout
++                .colors
++                .iter()
++                .zip(first.shape.colors.iter())
++                .any(|(color, shape)| color.is_some() && shape.is_none())
++        });
++        let backings_after_first = match inline || omitted_first {
+             true => Clears::plan(
+                 (layout.colors.iter().flatten())
+                     .filter(|c| {
+@@ -5736,7 +5746,7 @@ impl RenderLowering {
+         if let Some(clears) = &backings_after_first {
+             uses.extend(clears.uses.iter().cloned());
+         }
+-        let backings_after_first = backings_after_first.filter(|_| inlined == 1);
++        let backings_after_first = backings_after_first.filter(|_| inlined <= 1);
+         let mut copied_back =
+             scratch(&|index, c| stored(c) && !merged.iter().any(|&(at, _)| at == index));
+         copied_back.extend(depth_stencil_copies(true));
+@@ -6655,6 +6665,11 @@ impl RenderLowering {
+                             }
+                             raw.cmd_end_render_pass(command_buffer);
+                             steps.ended(raw, command_buffer, index);
++                            if index == 0 {
++                                if let Some(clears) = &backings_after_first {
++                                    clears.record_in(raw, command_buffer);
++                                }
++                            }
+                             steps.after(raw, command_buffer, index, tiles);
+                         }
+                         steps.end(raw, command_buffer);
+@@ -6706,6 +6721,17 @@ impl RenderLowering {
+                         }
+                     },
+                 );
++            } else if let Some(clears) = &backings_after_first {
++                core.command(
++                    render_target::ATTACHMENT_STAGES,
++                    &[],
++                    |raw, command_buffer| {
++                        // SAFETY: recording outside a render pass; `instances[0]` omitted the
++                        // memoryless colors so does not touch their backings, and the clears live
++                        // until the command buffer completes.
++                        unsafe { clears.record_in(raw, command_buffer) }
++                    },
++                );
+             }
+             // The command buffer of the instances recorded inline and the steps after them goes
+             // over to the segment, which places it after what it records before the pass.
+@@ -7290,6 +7316,28 @@ impl RenderLowering {
+         })
+     }
+ 
++    /// Whether `self.current.shape` omits any unheld memoryless color present in `self.layout`.
++    pub(super) fn omits_memoryless(&self) -> bool {
++        self.layout
++            .colors
++            .iter()
++            .zip(self.current.shape.colors.iter())
++            .any(|(color, shape)| color.is_some() && shape.is_none())
++    }
++
++    /// Whether a draw fetching `fetched` reads an unheld memoryless color.
++    fn fetches_memoryless(&self, fetched: &[u32]) -> bool {
++        fetched.iter().any(|&index| {
++            self.layout
++                .colors
++                .get(index as usize)
++                .and_then(Option::as_ref)
++                .is_some_and(|color| {
++                    color.stand_in.is_none() && (color.memoryless || memoryless(&color.target))
++                })
++        })
++    }
++
+     /// Whether the pass's color `index` renders into its own target for the rest of the pass,
+     /// whatever a later draw fetches: a fetch in the interlock of a single-sampled pass that does
+     /// not fetch input attachments renders it in place where its texture is not memoryless and its
+@@ -9744,10 +9792,15 @@ impl RenderLowering {
+         // recorded inline writes: the pass's first draw that records keeps its first instance in
+         // a secondary, and a later one records into a new instance after the inline one
+         // (`render/inline_first.rs`).
++        let omitted = self.omits_memoryless();
+         let deciding = matches!(self.inline, inline_first::Inline::Open { .. });
+-        let unheld_writes = (self.current.inline || deciding)
+-            && self.writes_memoryless(&pipeline, routing, zeroes_colors);
+-        let first_write = self.current.inline && unheld_writes;
++        let uses_memoryless = self.writes_memoryless(&pipeline, routing, zeroes_colors)
++            || self.fetches_memoryless(&fetched)
++            || imageblock_use.is_some()
++            || self.imageblock.is_some()
++            || self.tile_imageblock;
++        let unheld_writes = (self.current.inline || deciding || omitted) && uses_memoryless;
++        let first_write = (self.current.inline || omitted) && unheld_writes;
+         let (next, stood) = self.next_instance(
+             (&fetched, Some(&pipeline)),
+             (stencil_use.is_some(), tests_use.is_some()),
+diff --git a/crates/metal2vulkan-runtime/src/render/executions.rs b/crates/metal2vulkan-runtime/src/render/executions.rs
+index 1f2971f..82f7937 100644
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -643,6 +643,7 @@ impl RenderLowering {
+                 hidden.is_some(),
+             );
+         let apart = self.current.inline
++            || self.omits_memoryless()
+             || self.current.feedback != Feedback::NONE
+             || self.current.leading.is_some();
+         let (mut next, stood) = self.next_instance(
+diff --git a/crates/metal2vulkan-runtime/src/render/inline_first.rs b/crates/metal2vulkan-runtime/src/render/inline_first.rs
+index d4a61e2..72d919f 100644
+--- a/crates/metal2vulkan-runtime/src/render/inline_first.rs
++++ b/crates/metal2vulkan-runtime/src/render/inline_first.rs
+@@ -167,6 +167,7 @@ use super::extended_shadow::ExtendedShadows;
+ use super::inline_splits::Later;
+ use super::{Instance, Next, RenderLowering, ViewSetup};
+ use crate::clear_reach;
++use crate::color_list::ColorList;
+ use crate::device::Device;
+ use crate::error::Error;
+ use crate::render_pass::{ColorTarget, DepthStencilTarget, PassLayout};
+@@ -249,6 +250,45 @@ fn loads_all(layout: &PassLayout) -> bool {
+     colors.chain(aspects).all(|load| load == LoadAction::Load)
+ }
+ 
++/// Omit unheld `memoryless` `DontCare`/`DontCare` color attachments from `shape` when the pass
++/// opens for inline-first recording (`opens_inline` already verified `DontCare` load/store, no
++/// resolve, no stand-in/planes, single sample, single layer). Any draw that writes or fetches a
++/// memoryless color, or uses imageblock / tile dispatch / ICB, replaces or splits into a new
++/// instance with the full `PassShape` and zero-cleared backing.
++pub(super) fn omit_memoryless(layout: &PassLayout, shape: &mut PassShape) {
++    let has_other = layout.depth_stencil.is_some()
++        || layout.colors.iter().flatten().any(|color| {
++            !(color.stand_in.is_none()
++                && (color.memoryless || super::memoryless(&color.target)))
++        });
++    if !has_other {
++        return;
++    }
++    let mut omitted = false;
++    for (index, color) in layout.colors.iter().enumerate() {
++        let Some(color) = color else {
++            continue;
++        };
++        if color.stand_in.is_none() && (color.memoryless || super::memoryless(&color.target)) {
++            if let Some(slot) = shape.colors.get_mut(index) {
++                *slot = None;
++                omitted = true;
++            }
++        }
++    }
++    if omitted && !shape.no_inputs.is_empty() {
++        if let Ok(filtered) = ColorList::of(
++            shape
++                .no_inputs
++                .iter()
++                .copied()
++                .filter(|&i| shape.colors.get(i as usize).copied().flatten().is_some()),
++        ) {
++            shape.no_inputs = filtered;
++        }
++    }
++}
++
+ /// Whether a pass of `layout` on `device`, rate-mapped where `rate_mapped` says, with the
+ /// extended-range shadows `extended`, lets its first instance record inline (the module docs):
+ /// else the first check it fails ([`NotInline`]).
+@@ -634,7 +674,7 @@ impl RenderLowering {
+             shared.counts.inline_pass();
+             return;
+         }
+-        let clear_values = render_target::clear_values(&self.layout);
++        let clear_values = render_target::clear_values_for(&self.layout, &shape);
+         let info = vk::RenderPassBeginInfo::default()
+             .render_pass(pass.raw)
+             .framebuffer(framebuffer.raw)
+diff --git a/crates/metal2vulkan-runtime/src/render/inline_splits.rs b/crates/metal2vulkan-runtime/src/render/inline_splits.rs
+index ab47f83..e947d9a 100644
+--- a/crates/metal2vulkan-runtime/src/render/inline_splits.rs
++++ b/crates/metal2vulkan-runtime/src/render/inline_splits.rs
+@@ -808,7 +808,7 @@ fn record_kept(
+         unsafe { clears.record_in(raw, held) };
+     }
+     let [width, height] = layout.extent;
+-    let clear_values = render_target::clear_values(layout);
++    let clear_values = render_target::clear_values_for(layout, &instance.shape);
+     let info = vk::RenderPassBeginInfo::default()
+         .render_pass(pass)
+         .framebuffer(framebuffer)
+diff --git a/crates/metal2vulkan-runtime/src/render_target.rs b/crates/metal2vulkan-runtime/src/render_target.rs
+index 9fb0681..38abbd3 100644
+--- a/crates/metal2vulkan-runtime/src/render_target.rs
++++ b/crates/metal2vulkan-runtime/src/render_target.rs
+@@ -1414,7 +1414,10 @@ pub(super) fn final_pass(
+         .colors
+         .iter()
+         .enumerate()
+-        .filter_map(|(index, color)| Some((index as u32, color.as_ref()?)))
++        .filter_map(|(index, color)| {
++            shape.colors.get(index).copied().flatten()?;
++            Some((index as u32, color.as_ref()?))
++        })
+         .map(|(index, color)| match shape.storage.contains(&index) {
+             // A color its draws read and write as a storage image: the sample planes' anchor,
+             // which the subpass keeps, or one it leaves out.
+@@ -1488,7 +1491,10 @@ pub(super) fn leading_pass(
+         .colors
+         .iter()
+         .enumerate()
+-        .filter_map(|(index, color)| Some((index as u32, color.as_ref()?)))
++        .filter_map(|(index, color)| {
++            shape.colors.get(index).copied().flatten()?;
++            Some((index as u32, color.as_ref()?))
++        })
+         .map(|(index, _)| match shape.storage.contains(&index) {
+             true if anchor == Some(index) => ANCHORED,
+             true => LEFT_OUT,
+@@ -2334,6 +2340,9 @@ pub(super) fn framebuffer_over(
+         let Some(color) = color else {
+             continue;
+         };
++        if shape.colors.get(index).copied().flatten().is_none() {
++            continue;
++        }
+         let target = viewed(&color.target);
+         let left_out = shape.storage.contains(&(index as u32))
+             && anchor != Some(index as u32)
+@@ -2441,11 +2450,27 @@ impl ClearValues {
+ /// The clear values of `layout`'s attachments, in the framebuffer's order (ignored where the load
+ /// operation is not `CLEAR`).
+ pub(super) fn clear_values(layout: &PassLayout) -> ClearValues {
++    clear_values_filtered(layout, None)
++}
++
++/// The clear values of `layout`'s attachments present in `shape`, in the framebuffer's order
++/// (omitting color slots whose `shape.colors[index]` is `None`).
++pub(super) fn clear_values_for(layout: &PassLayout, shape: &PassShape) -> ClearValues {
++    clear_values_filtered(layout, Some(shape))
++}
++
++fn clear_values_filtered(layout: &PassLayout, shape: Option<&PassShape>) -> ClearValues {
+     let mut values = ClearValues {
+         values: [vk::ClearValue::default(); MAX_COLOR_ATTACHMENTS + 1],
+         len: 0,
+     };
+-    for color in layout.colors.iter().flatten() {
++    for (index, color) in layout.colors.iter().enumerate() {
++        let Some(color) = color else {
++            continue;
++        };
++        if shape.is_some_and(|s| s.colors.get(index).copied().flatten().is_none()) {
++            continue;
++        }
+         values.push(vk::ClearValue { color: color.clear });
+     }
+     if let Some(ds) = &layout.depth_stencil {
