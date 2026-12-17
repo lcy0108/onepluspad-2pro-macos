@@ -257,7 +257,10 @@ Native build inputs
   The render-area tile culling patch 0053 uses the T1 design from
   Thxsry/unixnu-elden f1609a8417ad34aabbedb9244040832be232663d
   (turnip-r41-p4-tile-cull-load-store-pred; MIT; Thxsry) as a reference
-  for reusing Mesa's geometric visibility test.
+  for reusing Mesa's geometric visibility test. The linear-colour sysmem
+  patch 0057 uses the linear-colour heuristic from the same revision
+  (turnip-linear-color-sysmem.patch; MIT; Thxsry) as a reference, placed
+  in the bandwidth decision after the explicit forced-GMEM rules.
 
   Graphics linking uses the Apple Command Line Tools package locally with
   Darling e947f0d5a3c6bba27e3631d9bf0da2a9840e6894 (recorded in the

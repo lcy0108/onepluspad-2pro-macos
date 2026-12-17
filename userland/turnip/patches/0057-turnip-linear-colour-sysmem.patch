@@ -1,0 +1,76 @@
+SPDX-License-Identifier: MIT
+Design reference: Thxsry/unixnu-elden f1609a8417ad34aabbedb9244040832be232663d
+(gpu-metal/mesa-patches/turnip-linear-color-sysmem.patch, MIT; later
+turnip-r40-linear-cost-autotune.patch replaced it with a profiled cost model).
+
+In the bandwidth algorithm, choose SYSMEM for a render pass whose subpass
+colour attachment is TILE6_LINEAR when the pass does not carry a GMEM-avoidable
+unbacked lazy attachment. The bandwidth model counts load/store bytes but has
+no tile-layout term; explicit forced-GMEM, early-return, preemption and
+profiled-algorithm rules keep their precedence.
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1809,6 +1809,47 @@
+    return key;
+ }
+ 
++/* The bandwidth estimator counts load/store bytes but not tile layout; a
++ * linear colour attachment has no tiled/UBWC layout. */
++static bool
++tu_has_linear_color_attachment(const struct tu_cmd_state *cmd_state,
++                               const struct tu_render_pass *pass)
++{
++   for (unsigned s = 0; s < pass->subpass_count; s++) {
++      const struct tu_subpass *subpass = &pass->subpasses[s];
++      for (unsigned i = 0; i < subpass->color_count; i++) {
++         const uint32_t a = subpass->color_attachments[i].attachment;
++         const struct tu_image_view *iview =
++            a != VK_ATTACHMENT_UNUSED ? cmd_state->attachments[a] : NULL;
++         if (iview && iview->image->layout[0].tile_mode == TILE6_LINEAR)
++            return true;
++      }
++   }
++   return false;
++}
++
++static bool
++tu_has_gmem_avoidable_lazy_attachment(const struct tu_cmd_state *cmd_state,
++                                      const struct tu_render_pass *pass,
++                                      const struct tu_framebuffer *framebuffer)
++{
++   for (unsigned i = 0; i < framebuffer->attachment_count; i++) {
++      const struct tu_image_view *iview = cmd_state->attachments[i];
++      if (!iview)
++         continue;
++      const struct tu_image *img = iview->image;
++      if (!(img->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++          img->mem && img->mem->lazy && !img->mem->bo &&
++          !pass->attachments[i].load &&
++          !pass->attachments[i].load_stencil &&
++          !pass->attachments[i].store &&
++          !pass->attachments[i].store_stencil &&
++          iview != cmd_state->lrz.image_view)
++         return true;
++   }
++   return false;
++}
++
+ tu_autotune::render_mode
+ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx, rp_key_opt key_opt)
+ {
+@@ -1990,8 +2031,12 @@
+    if (config.is_enabled(algorithm::PROFILED) || config.is_enabled(algorithm::PROFILED_IMM))
+       return history.profiled.get_optimal_mode(history);
+ 
+-   if (config.is_enabled(algorithm::BANDWIDTH))
++   if (config.is_enabled(algorithm::BANDWIDTH)) {
++      if (tu_has_linear_color_attachment(cmd_state, pass) &&
++          !tu_has_gmem_avoidable_lazy_attachment(cmd_state, pass, framebuffer))
++         return forced("Linear colour attachment", render_mode::SYSMEM);
+       return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state);
++   }
+ 
+    return default_mode;
+ }
